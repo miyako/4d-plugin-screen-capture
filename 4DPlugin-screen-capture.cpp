@@ -297,6 +297,7 @@ private:
 
     Callback m_callback;
     bool m_valid{ false };
+    SizeInt32 m_pool_size{};
 
 public:
     // True only if a D3D11 device and its WinRT interop wrapper were created
@@ -376,10 +377,11 @@ bool GraphicsCapture::startImpl(bool free_threaded, const Callback& callback, co
     if (m_capture_item) {
         // create frame pool
         auto size = m_capture_item.Size();
+        m_pool_size = size;
         if (free_threaded)
-            m_frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(m_device_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
+            m_frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(m_device_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
         else
-            m_frame_pool = Direct3D11CaptureFramePool::Create(m_device_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
+            m_frame_pool = Direct3D11CaptureFramePool::Create(m_device_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
         m_frame_arrived = m_frame_pool.FrameArrived(auto_revoke, { this, &GraphicsCapture::onFrameArrived });
 
         // capture start
@@ -417,6 +419,16 @@ void GraphicsCapture::onFrameArrived(winrt::Windows::Graphics::Capture::Direct3D
     }
     auto size = frame.ContentSize();
 
+    // On DPI-scaled displays the GraphicsCaptureItem size is reported in
+    // logical (DPI-virtualized) units while frames arrive at the physical
+    // pixel size; recreate the pool once at the real content size so the
+    // capture is not clipped to the virtualized resolution.
+    if (size.Width != m_pool_size.Width || size.Height != m_pool_size.Height) {
+        m_pool_size = size;
+        sender.Recreate(m_device_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+        return;
+    }
+
     com_ptr<ID3D11Texture2D> surface;
     auto access = frame.Surface().try_as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
     if (!access) {
@@ -426,7 +438,12 @@ void GraphicsCapture::onFrameArrived(winrt::Windows::Graphics::Capture::Direct3D
     if (FAILED(hr) || !surface) {
         return;
     }
-    m_callback(surface.get(), size.Width, size.Height);
+
+    D3D11_TEXTURE2D_DESC desc{};
+    surface->GetDesc(&desc);
+    int w = (size.Width < (int)desc.Width) ? size.Width : (int)desc.Width;
+    int h = (size.Height < (int)desc.Height) ? size.Height : (int)desc.Height;
+    m_callback(surface.get(), w, h);
 }
 
 static bool ReadTexture(ID3D11Texture2D* tex, int width, int height, const std::function<void(void*, int)>& callback)
